@@ -123,3 +123,8 @@ class LeaderboardEntry(BaseModel):
 class LeaderboardResponse(BaseModel):
     quiz_id: int
     leaderboard: List[LeaderboardEntry]
+
+# rate limiting dto validation
+class ErrorResponse(BaseModel):
+    detail: str
+    error_code: str = "RATE_LIMITED"

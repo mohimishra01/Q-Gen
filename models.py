@@ -1,4 +1,5 @@
 from sqlalchemy import Column, Integer, String, ForeignKey,JSON
+from sqlalchemy.orm import relationship
 from database import Base
 
 class User(Base):
@@ -17,6 +18,10 @@ class Student(Base):
     contact = Column(String, nullable=False, unique=True, index=True)
     batch_id = Column(Integer, ForeignKey("batches.id"), nullable=False)
 
+    #relationships
+    batch = relationship("Batch")
+    attempts = relationship("Attempt")
+
 class Teacher(Base):
     __tablename__ = "teachers"
 
@@ -26,6 +31,10 @@ class Teacher(Base):
     email = Column(String, unique=True, index=True)
     contact = Column(String, nullable=False, unique=True, index=True)                
     department = Column(String, nullable=False)
+
+    #relationships
+    batches = relationship("Batch", secondary="teacher_batches") 
+    quizzes = relationship("Quiz") # Links to all quizzes created by this teacher
 
 class Batch(Base):
     __tablename__ = "batches"
@@ -44,6 +53,11 @@ class Quiz(Base):
     title = Column(String, nullable=False)
     teacher_id = Column(Integer, ForeignKey("teachers.id"), nullable=False)
     batch_id = Column(Integer, ForeignKey("batches.id"), index=True, nullable=False)
+    
+    #relationships
+    batch = relationship("Batch")
+    questions = relationship("Question") # Links to all questions in this quiz
+    attempts = relationship("Attempt") # Links to all student attempts for this quiz
 
 class Question(Base):
     __tablename__ = "questions"
@@ -59,6 +73,10 @@ class Attempt(Base):
     student_id = Column(Integer, ForeignKey("students.id"), nullable=False)
     quiz_id = Column(Integer, ForeignKey("quizzes.id"), nullable=False)
     score = Column(Integer, nullable=False)
+
+    #relationships
+    student = relationship("Student") # Links to the student who took it
+    quiz = relationship("Quiz") # Links to the quiz taken
 
 """
 primary_key=True: Uniquely identifies each row. It automatically prevents duplicates and nulls for that specific column, acting as the absolute reference point for the record.

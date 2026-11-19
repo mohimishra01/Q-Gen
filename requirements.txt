@@ -12,6 +12,9 @@ SQLAlchemy
 psycopg2-binary        # psycopg2 is gnerally downloaded but i opted binary bcz its basicallay a wrapper over c code
                        # earlier required c/c++ visual studio code development tools but  binary version is precompiled and bypass that need
 
+#rate limiting pacakages
+slowapi   # fastapi specific wrapper for rate  limiting
+redis     # In-Memory database used by slowapi to store counters.
 
 # llm & Prompting
 langchain

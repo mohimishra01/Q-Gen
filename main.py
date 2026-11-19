@@ -5,19 +5,26 @@ from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from typing import Optional,List
 
 #for jwt creation and password hashing
-from jose import jwt
+from jose import jwt, JWTError
 from datetime import datetime, timedelta, timezone
 from passlib.context import CryptContext
 
 #for database integration
 from sqlalchemy.orm import Session
 from sqlalchemy import desc
-from sqlalchemy.exc import IntegrityError ## duplicate emaail and contact
+from sqlalchemy.exc import IntegrityError  # duplicate emaail and contact
 
 # to load used signing algo(signature) & secret_key for jwt token creation from.env
 import os
 from dotenv import load_dotenv
 load_dotenv()
+
+# rate limiting library, database and pacakages
+from fastapi import Request                                    #Gives slowapi access to the incoming HTTP request object
+from fastapi.responses import JSONResponse                     # to return json response from custom 429 error handler
+from slowapi.errors import RateLimitExceeded                   # rate limit exception thrown to handler
+from rate_limiter import sliding_limiter, fixed_limiter, global_limiter,get_user_key, get_global_key    # Redis limiters (slinding and fixed window)        
+from slowapi.middleware import SlowAPIASGIMiddleware           # imports slowapi asgi middleware that intercepts  every incoming request
 
 #user_created_files import
 import ai_engine
@@ -26,12 +33,27 @@ import models
 from database import engine, SessionLocal
 
 
-# Yahan par magic hota hai! Ye line models.py ki saari tables DB me create kar degi.
+#this line, models.py ki saari tables DB me create kar deti hai.
 models.Base.metadata.create_all(bind=engine) 
+
+#creating instance
 
 app = FastAPI()
 
-# --- JWT & Auth Config ---
+
+#---------RATE LIMITING-------------------
+
+app.state.limiter = global_limiter  # attaches app wide limiter to the fastapi app.
+app.add_middleware(SlowAPIASGIMiddleware)
+
+#custom error (429) handler
+@app.exception_handler(RateLimitExceeded)
+async def rate_limit_handler(_request: Request, exc: RateLimitExceeded):
+    body = dtos.ErrorResponse(detail=f"Too many requests. Please wait and try again.")
+    return JSONResponse(status_code=429, content=body.model_dump())
+
+
+# --- JWT & Auth Config ------------------
 SECRET_KEY = os.getenv("SECRET_KEY")
 ALGORITHM = os.getenv("ALGORITHM")
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
@@ -63,11 +85,12 @@ def get_db():
         db.close()
 
 #  2.VERIFY TOKEN (authentication)
-def verification(token: str = Depends(oauth2_schema)):
+def verification(request: Request, token: str = Depends(oauth2_schema)):
     try:
         payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        request.state.user_id = payload.get("user_id")  # 2. Save user_id on request.state
         return payload  # Ab sirf username nahi, pura payload bhejenge (jisme role bhi hai)
-    except:
+    except JWTError:
         raise HTTPException(status_code=401, detail="Unauthorized access")
 
 # 3.ROLE BASED ACCESS: TEACHER
@@ -82,7 +105,21 @@ def require_student(current_user: dict = Depends(verification)):
         raise HTTPException(status_code=403, detail="Access denied: Students only")
     return current_user
 
-# 5.RBAC for generating the quiz preview ("/generate_preview")---
+#5. authentication :-return teacher object
+def get_current_teacher_profile(current_user: dict = Depends(require_teacher), db: Session = Depends(get_db)):
+    teacher = db.query(models.Teacher).filter(models.Teacher.user_id == current_user.get("user_id")).first()
+    if not teacher:
+        raise HTTPException(status_code=403, detail="Complete profile first.")
+    return teacher
+
+# 6. Authentication :-returns student object
+def get_current_student_profile(current_user: dict = Depends(require_student), db: Session = Depends(get_db)):
+    student = db.query(models.Student).filter(models.Student.user_id == current_user.get("user_id")).first()
+    if not student:
+        raise HTTPException(status_code=403, detail="Complete profile first.")
+    return student
+
+# 7.RBAC for generating the quiz preview ("/generate_preview")---
 def teacher_batch_ownership(          
     batch_id: int = Form(...),
     current_user: dict = Depends(require_teacher),
@@ -90,7 +127,7 @@ def teacher_batch_ownership(
 ):
     teacher = db.query(models.Teacher).filter(models.Teacher.user_id == current_user.get("user_id")).first()
     if not teacher:
-        raise HTTPException(status_code=404, detail="Teacher profile not found")
+        raise HTTPException(status_code=403, detail="Complete profile first")
 
     authority= db.query(models.TeacherBatch).filter_by(teacher_id=teacher.id, batch_id=batch_id).first()
     if not authority:
@@ -98,7 +135,7 @@ def teacher_batch_ownership(
    
     return teacher  # Returns the SQLAlchemy Teacher object directly to endpoints.
 
-# 6.RBAC for saving quiz and access leaderboard( "/save_quiz" & "/quiz/{quiz_id}/leaderboard")---
+# 8.RBAC for saving quiz and access leaderboard( "/save_quiz" & "/quiz/{quiz_id}/leaderboard")---
 def teacher_BatchAndQuiz_ownership(          
     quiz_id: Optional[int] = None,
     quiz_to_save: Optional[dtos.QuizSaveSchema] = None,
@@ -107,7 +144,7 @@ def teacher_BatchAndQuiz_ownership(
 ):
     teacher = db.query(models.Teacher).filter(models.Teacher.user_id == current_user.get("user_id")).first()
     if not teacher:
-        raise HTTPException(status_code=404, detail="Teacher profile not found")
+        raise HTTPException(status_code=403, detail="Complete profile first")
 
     # Handles GET /quiz/{quiz_id}/leaderboard
     if quiz_id is not None:
@@ -121,7 +158,7 @@ def teacher_BatchAndQuiz_ownership(
 
     return teacher
 
-# 7. RBAC: STUDENT (Checks if Quiz belongs to Student's Batch) ---
+# 9. RBAC: STUDENT (Checks if Quiz belongs to Student's Batch) ---
 def check_student_authority(
     quiz_id: Optional[int] = None,                  # Grabs {quiz_id} from URL in GET /quiz/{quiz_id}
     submission: Optional[dtos.QuizSubmit] = None,   # Grabs JSON body in POST /submit-quiz
@@ -148,7 +185,8 @@ def check_student_authority(
 
 # 1. REGISTER API (Naya user banayega)
 @app.post("/register") #fastapi path operation decorater
-def register(user: dtos.NewUser, db: Session = Depends(get_db)):
+@fixed_limiter.limit("60/minute;300/hour", key_func=get_global_key)
+def register(request:Request, user: dtos.NewUser, db: Session = Depends(get_db)):
     
     # Check agar user pehle se hai
     existing_user = db.query(models.User).filter(models.User.username == user.username).first()
@@ -167,7 +205,8 @@ def register(user: dtos.NewUser, db: Session = Depends(get_db)):
 
 # 2. LOGIN API (Real DB se check karega)
 @app.post("/login")
-def login(form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
+@sliding_limiter.limit("600/minute", key_func=get_global_key)
+def login(request:Request, form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
     # Fake DB ki jagah ab real DB me user dhoondho
     user = db.query(models.User).filter(models.User.username == form_data.username).first()
 
@@ -186,7 +225,12 @@ def login(form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depend
 
 # 1.1 teacher profile data saving in db
 @app.post("/teacher/complete_profile")
-def complete_profile(profile: dtos.TeacherProfileCreate, current_user: dict = Depends(require_teacher), db: Session = Depends(get_db)):
+@fixed_limiter.limit("5/hour")
+def teacher_complete_profile(
+    request:Request,
+    profile: dtos.TeacherProfileCreate, 
+    current_user: dict = Depends(require_teacher), 
+    db: Session = Depends(get_db)):
    
     user_id=current_user.get("user_id")
     existing_teacher = db.query(models.Teacher).filter(models.Teacher.user_id == user_id).first()
@@ -214,7 +258,8 @@ def complete_profile(profile: dtos.TeacherProfileCreate, current_user: dict = De
 
 #1.2 checking the completion of teacher profile before providing other services
 @app.get("/teacher/check_profile")
-def check_profile(current_user: dict = Depends(require_teacher), db: Session = Depends(get_db)):
+@fixed_limiter.shared_limit("120/minute", scope="reads")  # scopre to create a shared pointer for multiple routes with same scope
+def teacher_check_profile(request:Request, current_user: dict = Depends(require_teacher), db: Session = Depends(get_db)):
    
     # Check if a student record exists for this user_id
     teacher = db.query(models.Teacher).filter(models.Teacher.user_id == current_user.get("user_id")).first()
@@ -223,14 +268,10 @@ def check_profile(current_user: dict = Depends(require_teacher), db: Session = D
 
 #1.3 to provide profile data to teacher on request
 @app.get("/teacher/me", response_model=dtos.TeacherProfileOut)
-def get_teacher_profile(current_user: dict = Depends(require_teacher), db: Session = Depends(get_db)):
-   
-    # 1. Fetching the teacher roe object 
-    teacher = db.query(models.Teacher).filter(models.Teacher.user_id == current_user.get("user_id")).first()
-    if not teacher:
-        raise HTTPException(status_code=404, detail="Profile not found")
-        
-    # 2. Return the data (FastAPI automatically converts this to JSON)
+@fixed_limiter.shared_limit("120/minute", scope="reads")
+def get_teacher_profile(request:Request, teacher: models.Teacher = Depends(get_current_teacher_profile), db: Session = Depends(get_db)):
+
+    # Return the data (FastAPI automatically converts this to JSON)
     return {
         "name": teacher.teacher_name,
         "email": teacher.email,
@@ -241,20 +282,17 @@ def get_teacher_profile(current_user: dict = Depends(require_teacher), db: Sessi
 
 #1.4  It assigns batches to teachers
 @app.post("/teacher/assign-batch")
-def batch_assignment(batch_data: dtos.BatchAssign, 
-                    current_user: dict = Depends(require_teacher), 
-                    db: Session = Depends(get_db)
-                    ):
+@fixed_limiter.limit("10/minute")
+def batch_assignment(
+                    request:Request, 
+                    batch_data: dtos.BatchAssign, 
+                    teacher: models.Teacher = Depends(get_current_teacher_profile), 
+                    db: Session = Depends(get_db)):
     
-    # 1. Fetch the teacher's row object
-    teacher = db.query(models.Teacher).filter(models.Teacher.user_id == current_user.get("user_id")).first()
-    if not teacher:
-        raise HTTPException(status_code=404, detail="Teacher profile not found. Complete profile first.")
-
-    # 2.Normalizing batch name (e.g., " cs-2026 " -> "CS-2026") to prevent case/space duplicates
+    # 1.Normalizing batch name (e.g., " cs-2026 " -> "CS-2026") to prevent case/space duplicates
     clean_batch_name = batch_data.batch_name.strip().upper()
 
-    # 3. Get-or-Create in BATCHES table
+    # 2. Get-or-Create in BATCHES table
     batch = db.query(models.Batch).filter(models.Batch.batch_name == clean_batch_name).first()
     if not batch:
         batch = models.Batch(batch_name=clean_batch_name)
@@ -262,7 +300,7 @@ def batch_assignment(batch_data: dtos.BatchAssign,
         db.commit()
         db.refresh(batch)  # Fetches the auto-generated batch.id
 
-    # 4. Prevent duplicate linking in TEACHER_BATCHES
+    # 3. Prevent duplicate linking in TEACHER_BATCHES
     existing_link = db.query(models.TeacherBatch).filter_by(
         teacher_id=teacher.id, 
         batch_id=batch.id
@@ -271,7 +309,7 @@ def batch_assignment(batch_data: dtos.BatchAssign,
     if existing_link:
         raise HTTPException(status_code=409, detail="You are already assigned to this batch")
 
-    # 5. Link teacher and batch in junction table
+    # 4. Link teacher and batch in junction table
     new_link = models.TeacherBatch(teacher_id=teacher.id, batch_id=batch.id)
     db.add(new_link)
     db.commit()
@@ -281,29 +319,30 @@ def batch_assignment(batch_data: dtos.BatchAssign,
     
 #1.5 Returns all batches linked to teacher during quiz creations
 @app.get("/teacher/my-batches", response_model=List[dtos.BatchOut])
-def linked_batches(current_user: dict = Depends(require_teacher), 
+@fixed_limiter.shared_limit("120/minute", scope="reads")
+def linked_batches( request: Request, teacher: models.Teacher = Depends(get_current_teacher_profile), 
                    db: Session = Depends(get_db)):
+   
  
-    # 1. Fetching teacher row object
-    teacher = db.query(models.Teacher).filter(models.Teacher.user_id == current_user.get("user_id")).first()
-    if not teacher:
-        return []
-
-    # 2. SQL JOIN: Fetch Batch details linked to this teacher via TeacherBatch
+   """ # 1. SQL JOIN: Fetch Batch details linked to this teacher via TeacherBatch
     batches = db.query(models.Batch).join(
         models.TeacherBatch, models.Batch.id == models.TeacherBatch.batch_id
     ).filter(
         models.TeacherBatch.teacher_id == teacher.id
-    ).all()
+    ).all() """
 
-    return batches
+    # The ORM automatically navigates the teacher_batches junction table
+   return teacher.batches
 
     
 # @app.post("/create-quiz") ---> generate_preview ---> /save_quiz (to allow teacher to see the quiz if he assured with it can save in db)
 
 #2.1 (generation of quiz through llm asynchronously)
 @app.post("/generate_preview")
+@sliding_limiter.limit("3/minute;30/hour", key_func=get_user_key)  # Per teacher
+@sliding_limiter.limit("27/minute", key_func=get_global_key)       # Below Groq RPM cap(30/minute)
 async def generate_quiz(
+    request: Request,
     batch_id: int = Form(...),
     topic: str = Form(...),
     num_questions: int = Form(...),
@@ -340,7 +379,11 @@ async def generate_quiz(
 
 #2.2 (saving the quiz after teacher confirmation)
 @app.post("/save_quiz")
-def save_quiz(quiz_to_save:dtos.QuizSaveSchema, teacher = Depends(teacher_BatchAndQuiz_ownership), db: Session = Depends(get_db)):
+@fixed_limiter.limit("3/minute;30/hour")  # Per teacher
+def save_quiz(request: Request,
+              quiz_to_save:dtos.QuizSaveSchema,
+              teacher = Depends(teacher_BatchAndQuiz_ownership), 
+              db: Session = Depends(get_db)):
 
         # authenticationa & RBAC already handled by :-check_teacher_authority         
             
@@ -350,7 +393,7 @@ def save_quiz(quiz_to_save:dtos.QuizSaveSchema, teacher = Depends(teacher_BatchA
             teacher_id=teacher.id
             )
         db.add(new_quiz)
-        db.commit()
+        db.flush()
         db.refresh(new_quiz) # it makes a select query to fetch the db auto generated  new_quiz.id and bind it the the python object
 
         #  Loop chala kar saare questions ko DB me add krdenge
@@ -369,13 +412,8 @@ def save_quiz(quiz_to_save:dtos.QuizSaveSchema, teacher = Depends(teacher_BatchA
 
 #3 all quizzes created by teacher till date
 @app.get("/my-quizzes",response_model=List[dtos.TeacherOwnQuiz])
-def get_my_quizzes(current_user: dict = Depends(require_teacher), db: Session = Depends(get_db)):
-   
-    # 1. Current teacher ko DB me dhoondho
-    teacher = db.query(models.Teacher).filter(models.Teacher.user_id== current_user.get("user_id")).first()
-    if not teacher:
-        return []
-    
+@fixed_limiter.shared_limit("120/minute", scope="reads")
+def get_my_quizzes(request:Request, teacher: models.Teacher = Depends(get_current_teacher_profile), db: Session = Depends(get_db)): 
     # SQL Join: 
     quizzes = db.query(
         models.Quiz.id,
@@ -389,9 +427,11 @@ def get_my_quizzes(current_user: dict = Depends(require_teacher), db: Session = 
     
     return quizzes
 
+
 # 4. LEADERBOARD API (Teacher API)
 @app.get("/quiz/{quiz_id}/leaderboard", response_model=dtos.LeaderboardResponse)
-def get_leaderboard(quiz_id: int, current_user = Depends(teacher_BatchAndQuiz_ownership), db: Session = Depends(get_db)):
+@fixed_limiter.limit("30/minute")
+def get_leaderboard(request:Request, quiz_id: int, current_user = Depends(teacher_BatchAndQuiz_ownership), db: Session = Depends(get_db)):
 
     # 1. SQL Join & Sort: Attempts aur Users table ko jodna aur highest score upar rakhna
     leaderboard_data = db.query(
@@ -403,13 +443,15 @@ def get_leaderboard(quiz_id: int, current_user = Depends(teacher_BatchAndQuiz_ow
     
     return {"quiz_id": quiz_id, "leaderboard": leaderboard_data}
 
+
 # ==========================================
 # STUDENT APIs
 # ==========================================
 
 # 1.0 fetching all batches available to let student decide their own batch
 @app.get("/all-batches",response_model=List[dtos.BatchOut])
-def get_batches(current_user:dict=Depends(require_student),
+@fixed_limiter.shared_limit("120/minute", scope="reads")
+def get_batches(request:Request, current_user:dict=Depends(require_student),
                 db: Session= Depends(get_db)):
    
     # 1. Fetch all available batches, sorted alphabetically for a clean UI dropdown
@@ -419,7 +461,8 @@ def get_batches(current_user:dict=Depends(require_student),
 
 # 1.1 student profile data saving in db
 @app.post("/student/complete_profile")
-def complete_profile(profile: dtos.StudentProfileCreate, current_user: dict = Depends(require_student), db: Session = Depends(get_db)):
+@fixed_limiter.limit("10/hour")
+def student_complete_profile(request:Request, profile: dtos.StudentProfileCreate, current_user: dict = Depends(require_student), db: Session = Depends(get_db)):
     #check for already saved profile
     user_id=current_user.get("user_id")
     existing_student = db.query(models.Student).filter(models.Student.user_id == user_id).first()
@@ -449,53 +492,38 @@ def complete_profile(profile: dtos.StudentProfileCreate, current_user: dict = De
     
     return {"message": "Profile completed successfully!"}
 
+
 #1.2 checking the profile complete before accessing other services
 @app.get("/student/check_profile")
-def check_profile(current_user: dict = Depends(require_student), db: Session = Depends(get_db)):
+@fixed_limiter.shared_limit("120/minute", scope="reads")
+def student_check_profile(request:Request, current_user: dict = Depends(require_student), db: Session = Depends(get_db)):
     
     # Check if a student record exists for this user_id
     student = db.query(models.Student).filter(models.Student.user_id == current_user.get("user_id")).first()
     return {"profile_completed": student is not None}
 
+
 #1.3 provide the profile data to student on request
 @app.get("/student/me", response_model=dtos.StudentProfileOut)
-def get_student_profile(current_user: dict = Depends(require_student), db: Session = Depends(get_db)):
-
-    # SQL Join: Fetching student details
-    result = db.query(
-        models.Student.student_name,
-        models.Student.email,
-        models.Student.contact,
-        models.Batch.batch_name
-    ).join(
-        models.Batch, models.Student.batch_id == models.Batch.id
-    ).filter(
-        models.Student.user_id == current_user.get("user_id")
-    ).first()
-    
-    if not result:
-        raise HTTPException(status_code=404, detail="Profile not found")
-        
+@fixed_limiter.shared_limit("120/minute", scope="reads")
+def get_student_profile(request:Request, student: models.Student = Depends(get_current_student_profile)):
     return {
-        "name": result.student_name,
-        "email": result.email,
-        "contact": result.contact,
-        "batch_name": result.batch_name 
+        "name": student.student_name,
+        "email": student.email,
+        "contact": student.contact,
+        "batch_name": student.batch.batch_name  # ORM automatically navigates the foreign key
     }
+
 
 # 2 AVAILABLE QUIZZES (Batch based filtering)
 @app.get("/available-quizzes", response_model=List[dtos.AvailableQuizOut])
-def get_available_quizzes(current_user: dict = Depends(require_student), db: Session = Depends(get_db)):
+@fixed_limiter.shared_limit("120/minute", scope="reads")
+def get_available_quizzes(request:Request, student: models.Student = Depends(get_current_student_profile), db: Session = Depends(get_db)):
 
-    # 1. extracting the Student ID & batch
-    student = db.query(models.Student).filter(models.Student.user_id == current_user.get("user_id")).first()
-    if not student:
-        return [] # Returns an empty list 
-
-    # 2. Subquery: Wo saari Quiz IDs, that student has already attempted
+    # 1. Subquery: Wo saari Quiz IDs, that student has already attempted
     attempted_quiz_ids = db.query(models.Attempt.quiz_id).filter(models.Attempt.student_id == student.id)
 
-    # 3. Main Query: Batch match karo AUR (~in_) filter lagao ki ID attempted list me NA ho
+    # 2. Main Query: Batch match karo AUR (~in_) filter lagao ki ID attempted list me NA ho
     available_quizzes = db.query(models.Quiz).filter(
              models.Quiz.batch_id == student.batch_id,
              ~models.Quiz.id.in_(attempted_quiz_ids)  # '~' ka matlab SQL me NOT hota hai
@@ -505,19 +533,21 @@ def get_available_quizzes(current_user: dict = Depends(require_student), db: Ses
 
 # 3. GET QUIZ BY ID (For attempting the quiz - Hides correct answers)
 @app.get("/quiz/{quiz_id}", response_model=dtos.QuizSentDB)
-def get_quiz_to_attempt(quiz_id: int, student = Depends(check_student_authority), db: Session = Depends(get_db)):
+@fixed_limiter.limit("10/minute")
+def get_quiz_to_attempt(request:Request, quiz_id: int, student = Depends(check_student_authority), db: Session = Depends(get_db)):
 
     quiz=db.query(models.Quiz).filter(models.Quiz.id==quiz_id).first()
+    #questions = db.query(models.Question).filter(models.Question.quiz_id == quiz_id).all()
     
-    questions = db.query(models.Question).filter(models.Question.quiz_id == quiz_id).all()
-    
-    #  Pydantic khud 'correct_answer' hata dega.
-    return {"quiz_title": quiz.title, "questions": questions}
+    # The ORM automatically fetches all related questions
+    return {"quiz_title": quiz.title, "questions": quiz.questions}
+
 
 # 4. SUBMIT QUIZ & EVALUATION ENGINE
 @app.post("/submit-quiz", response_model=dtos.SubmitQuizResponse)
-def submit_quiz(submission: dtos.QuizSubmit, student = Depends(check_student_authority), db: Session = Depends(get_db)):
-    # Authenticationa & TBAC already handled by check_student_authority
+@fixed_limiter.limit("5/minute")
+def submit_quiz(request:Request, submission: dtos.QuizSubmit, student = Depends(check_student_authority), db: Session = Depends(get_db)):
+    # Authenticationa & RBAC already handled by check_student_authority
     
     # Check if student already submitted this quiz
     #"Double Submit" ya "Race Condition" kehte hain,network slow hone ki wajah se request retry ho jate hai
@@ -547,12 +577,9 @@ def submit_quiz(submission: dtos.QuizSubmit, student = Depends(check_student_aut
 
 # 5. MY SCORES API (Student)
 @app.get("/my-scores", response_model=List[dtos.ScoreResponse])
-def get_my_scores(current_user: dict = Depends(require_student), db: Session = Depends(get_db)):
-      
-    student = db.query(models.Student).filter(models.Student.user_id == current_user.get("user_id")).first()
-    if not student:
-        return []
-    
+@fixed_limiter.shared_limit("120/minute", scope="reads")
+def get_my_scores(request:Request, student: models.Student = Depends(get_current_student_profile), db: Session = Depends(get_db)):
+
     # 1. SQL Join: Attempts aur Quiz table ko jodna
     scores_data = db.query(
         models.Attempt.quiz_id,
@@ -566,5 +593,6 @@ def get_my_scores(current_user: dict = Depends(require_student), db: Session = D
 
 
 @app.get("/")
+@global_limiter.exempt
 def health_check():
     return {"status": "ok"}

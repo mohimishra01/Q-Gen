@@ -11,14 +11,21 @@ from jose import jwt
 import os
 from dotenv import load_dotenv
 load_dotenv()
-#Frontend -> Backend Endpoint
-API_URL = os.getenv("API_URL")
-
-
-import requests
-import streamlit as st
 
 API_URL = os.getenv("API_URL")
+
+
+# handling the rate limit error in frontend
+def safe(res):
+    if res.status_code == 429:
+        try:
+            body = res.json()
+            msg = body.get("detail") or body.get("error")
+        except ValueError:
+            msg = None
+        st.warning(msg or "Too many requests. Please wait a few seconds and try again.")
+        st.stop()
+    return res
 
 
 # --- BACKEND COLD START WARM-UP GUARD ---
@@ -64,7 +71,7 @@ def auth_page():
             if submitted:
                 # FastAPI ka OAuth2PasswordRequestForm form-data expect karta hai, JSON nahi
                 login_data = {"username": username, "password": password}
-                response = requests.post(f"{API_URL}/login", data=login_data)
+                response = safe(requests.post(f"{API_URL}/login", data=login_data))
                 
                 if response.status_code == 200:
                     data = response.json() # .json() converts json format to python dictonary or list
@@ -95,7 +102,7 @@ def auth_page():
                     "password": new_pass,
                     "role": role
                 }
-                response = requests.post(f"{API_URL}/register", json=reg_data)
+                response = safe(requests.post(f"{API_URL}/register", json=reg_data))
                 
                 if response.status_code == 200:
                     st.success("Account created successfully! Please go to the Login tab.")
@@ -116,7 +123,7 @@ def teacher_dashboard():
 
     # profile checking before moving to other features
     if "teacher_profile" not in st.session_state:
-        status_res = requests.get(f"{API_URL}/teacher/check_profile", headers=headers)
+        status_res = safe(requests.get(f"{API_URL}/teacher/check_profile", headers=headers))
             
         if status_res.status_code == 200:
             st.session_state.teacher_profile = status_res.json().get("profile_completed", False)
@@ -144,7 +151,7 @@ def teacher_dashboard():
                     "department": department
                 }
                 
-                res = requests.post(f"{API_URL}/teacher/complete_profile", json=payload, headers=headers)
+                res = safe(requests.post(f"{API_URL}/teacher/complete_profile", json=payload, headers=headers))
                     
                 # Success: Profile created
                 if res.status_code == 200:
@@ -184,7 +191,7 @@ def teacher_dashboard():
         
         if "profile_data" not in st.session_state:
             with st.spinner("Loading profile..."):
-                res = requests.get(f"{API_URL}/teacher/me", headers=headers)
+                res = safe(requests.get(f"{API_URL}/teacher/me", headers=headers))
                 if res.status_code == 200:
                     st.session_state.profile_data = res.json()
                 else:
@@ -202,7 +209,7 @@ def teacher_dashboard():
         st.subheader("Manage Assigned Batches")
         
         # Fetch active batches linked to this teacher
-        my_batches_res = requests.get(f"{API_URL}/teacher/my-batches", headers=headers)
+        my_batches_res = safe(requests.get(f"{API_URL}/teacher/my-batches", headers=headers))
         if my_batches_res.status_code == 200:
             assigned = my_batches_res.json()
             if assigned:
@@ -222,11 +229,11 @@ def teacher_dashboard():
                 if not new_batch_name:
                     st.error("Batch name cannot be empty.")
                 else:
-                    assign_res = requests.post(
+                    assign_res = safe(requests.post(
                         f"{API_URL}/teacher/assign-batch",
                         json={"batch_name": new_batch_name},
                         headers=headers
-                    )
+                        ))
                     if assign_res.status_code == 200:
                         st.success(f"Successfully assigned to batch '{new_batch_name}'!")
                         time.sleep(1)
@@ -260,7 +267,7 @@ def teacher_dashboard():
             st.session_state.preview_quiz=None
 
         # Fetch teacher's batches for the dropdown
-        my_batches_res = requests.get(f"{API_URL}/teacher/my-batches", headers=headers)
+        my_batches_res = safe(requests.get(f"{API_URL}/teacher/my-batches", headers=headers))
         teacher_batch_map = {}
         if my_batches_res.status_code == 200:
             for b in my_batches_res.json():
@@ -326,12 +333,12 @@ def teacher_dashboard():
                             payload_files = {"file": (uploaded_file.name, uploaded_file.getvalue(), "application/pdf")}
                         
                         # API Call (FastAPI will extract via Form and File)
-                        response = requests.post(
+                        response = safe(requests.post(
                             f"{API_URL}/generate_preview", 
                             data=payload_data,   # Maps to FastAPI Form(...)
                             files=payload_files, # Maps to FastAPI File(...) - Triggers multipart/form-data
                             headers=headers
-                        )
+                        ))
                         
                         if response.status_code == 200:
                             st.session_state.preview_quiz={
@@ -359,7 +366,7 @@ def teacher_dashboard():
             save_btn = st.button("Save Quiz")
 
             if save_btn:
-                response=requests.post(f"{API_URL}/save_quiz", json=st.session_state.preview_quiz, headers=headers)
+                response=safe(requests.post(f"{API_URL}/save_quiz", json=st.session_state.preview_quiz, headers=headers))
 
                 if response.status_code == 200:
                     st.success("Quiz saved successfully in Database!")
@@ -375,7 +382,7 @@ def teacher_dashboard():
     elif page == "📚 My Quizzes":
         st.subheader("Your Quizes ")
         
-        total_quiz = requests.get(f"{API_URL}/my-quizzes", headers=headers)
+        total_quiz = safe(requests.get(f"{API_URL}/my-quizzes", headers=headers))
             
         if total_quiz.status_code == 200:
             quizzes = total_quiz.json()
@@ -392,7 +399,7 @@ def teacher_dashboard():
         st.subheader("Quiz Leaderboards")
         
         # API Call 1: Fetch quizzes to populate the dropdown
-        quiz_res = requests.get(f"{API_URL}/my-quizzes", headers=headers)
+        quiz_res = safe(requests.get(f"{API_URL}/my-quizzes", headers=headers))
         
         if quiz_res.status_code == 200:
             quizzes = quiz_res.json()
@@ -412,7 +419,7 @@ def teacher_dashboard():
                     selected_id = quiz_options[selected_quiz_label]
                     
                     # API Call 2: Fetch the actual leaderboard data
-                    lb_res = requests.get(f"{API_URL}/quiz/{selected_id}/leaderboard", headers=headers)
+                    lb_res = safe(requests.get(f"{API_URL}/quiz/{selected_id}/leaderboard", headers=headers))
                     
                     if lb_res.status_code == 200:
                         lb_data = lb_res.json()
@@ -455,7 +462,7 @@ def student_dashboard():
     
     # profile checking before moving to other features
     if "student_profile" not in st.session_state:
-        status_res = requests.get(f"{API_URL}/student/check_profile", headers=headers)
+        status_res = safe(requests.get(f"{API_URL}/student/check_profile", headers=headers))
         
         if status_res.status_code == 200:
             st.session_state.student_profile= status_res.json().get("profile_completed", False)
@@ -467,7 +474,7 @@ def student_dashboard():
         st.info("Welcome! Please complete your student profile to access quizzes.")
 
         # Fetching available batches for dropdown
-        batches_res = requests.get(f"{API_URL}/all-batches", headers=headers)
+        batches_res = safe(requests.get(f"{API_URL}/all-batches", headers=headers))
         batch_map = {}
         if batches_res.status_code == 200:
             for b in batches_res.json():
@@ -498,7 +505,7 @@ def student_dashboard():
                         "contact": contact,
                         "batch_id": batch_id
                         }
-                    res = requests.post(f"{API_URL}/student/complete_profile", json=payload, headers=headers)
+                    res = safe(requests.post(f"{API_URL}/student/complete_profile", json=payload, headers=headers))
                 
                     # Success: Profile created
                     if res.status_code == 200:
@@ -537,7 +544,7 @@ def student_dashboard():
         
         if "profile_data" not in st.session_state:
             with st.spinner("Loading profile..."):
-                res = requests.get(f"{API_URL}/student/me", headers=headers)
+                res = safe(requests.get(f"{API_URL}/student/me", headers=headers))
                 if res.status_code == 200:
                     st.session_state.profile_data = res.json()
                 else:
@@ -558,7 +565,7 @@ def student_dashboard():
         # AGAR QUIZ ACTIVE NAHI HAI, TOH SIRF DROPDOWN DIKHAO
         if not st.session_state.get("active_quiz_id"):
             # API call to get quizzes not yet attempted
-            response = requests.get(f"{API_URL}/available-quizzes", headers=headers)
+            response = safe(requests.get(f"{API_URL}/available-quizzes", headers=headers))
             
             if response.status_code == 200:
                 quizzes = response.json()
@@ -579,7 +586,7 @@ def student_dashboard():
         # --- RENDER THE QUIZ FORM IF A QUIZ IS SELECTED ---
         else:
             quiz_id = st.session_state.active_quiz_id
-            quiz_response = requests.get(f"{API_URL}/quiz/{quiz_id}", headers=headers)
+            quiz_response = safe(requests.get(f"{API_URL}/quiz/{quiz_id}", headers=headers))
             
             if quiz_response.status_code == 200:
                 quiz_data = quiz_response.json()
@@ -608,7 +615,7 @@ def student_dashboard():
                             "answers": student_answers
                         }
                         # API call to submit answers
-                        submit_res = requests.post(f"{API_URL}/submit-quiz", json=payload, headers=headers)
+                        submit_res = safe(requests.post(f"{API_URL}/submit-quiz", json=payload, headers=headers))
                         
                         if submit_res.status_code == 200:
                             score_data = submit_res.json()
@@ -636,7 +643,7 @@ def student_dashboard():
     # --- MY SCORES ---
     elif page =="🏆 My Scores":
         st.subheader("My Performance")
-        score_res = requests.get(f"{API_URL}/my-scores", headers=headers)
+        score_res = safe(requests.get(f"{API_URL}/my-scores", headers=headers))
         
         if score_res.status_code == 200:
             scores = score_res.json()
