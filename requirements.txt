@@ -1,5 +1,4 @@
 # Web Framework & Server
-fastapi
 fastapi[standard]
 uvicorn                # FastAPI ko run karne ke liye
 python-multipart       # FastAPI me Form(...) aur File(...) handle karne ke liye (Very Important!)
@@ -15,9 +14,9 @@ psycopg2-binary        # psycopg2 is gnerally downloaded but i opted binary bcz 
 #rate limiting pacakages
 slowapi   # fastapi specific wrapper for rate  limiting
 redis     # In-Memory database used by slowapi to store counters.
+limits    # library slowapi uses internally; must be recent for the sliding-window-counter strategy
 
 # llm & Prompting
-langchain
 langchain-groq
 langchain-core
 

@@ -1,7 +1,8 @@
 # DTO - Data Transfer Object.They strictly define how the data (payload) is transferred
 # between the frontend and backend, without worrying about how it is stored in the database."
-from pydantic import BaseModel,Field,ConfigDict
+from pydantic import BaseModel,Field,ConfigDict, model_validator
 from typing import List, Optional, Literal
+from mcq_validator import hard_checks
 
 # new user creation schema for  transfer of data and validation
 class NewUser(BaseModel):
@@ -71,6 +72,10 @@ class QuestionSaveSchema(BaseModel):
     question_text: str
     options: List[str]
     correct_answer: str
+    @model_validator(mode="after")
+    def verify_options(self):
+        hard_checks(self.options, self.correct_answer)
+        return self
 class QuizSaveSchema(BaseModel):
     batch_id: int
     topic: str

@@ -80,7 +80,7 @@ class Attempt(Base):
 
 """
 primary_key=True: Uniquely identifies each row. It automatically prevents duplicates and nulls for that specific column, acting as the absolute reference point for the record.
-index=True: Builds a B-Tree data structure under the hood. It optimizes read performance, dropping lookup time complexity from $O(N)$ (full table scan) to $O(\log N)$ for frequently queried columns like email or batch_id.
+index=True: Builds a B-Tree data structure under the hood. It optimizes read performance, dropping lookup time complexity from $O(N)$ (full table scan) to O(log N) for frequently queried columns like email or batch_id.
 unique=True: Enforces strict data integrity. It tells the database to reject the insert and throw an IntegrityError if someone tries to save a value that already exists in that column (critical for email, contact, and 1-to-1 user_id links).
 nullable=False: The database-level "required field". It prevents the application from saving empty (NULL) values, ensuring you don't end up with incomplete domain profiles.
 ForeignKey("table.column"): The relational glue. It enforces referential integrity, ensuring a record in one table perfectly maps to a valid record in another (e.g., ensuring an Attempt belongs to a real Student and a real Quiz).

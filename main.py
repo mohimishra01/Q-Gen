@@ -2,7 +2,7 @@
 from fastapi import FastAPI,Depends,HTTPException
 from fastapi import Form, File, UploadFile
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
-from typing import Optional,List
+from typing import Optional,List,Literal
 
 #for jwt creation and password hashing
 from jose import jwt, JWTError
@@ -312,7 +312,12 @@ def batch_assignment(
     # 4. Link teacher and batch in junction table
     new_link = models.TeacherBatch(teacher_id=teacher.id, batch_id=batch.id)
     db.add(new_link)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="You have already assigned this batch")
+
 
     return {"message": f"Batch '{batch.batch_name}' assigned successfully!", "batch_id": batch.id, "batch_name": batch.batch_name}
     
@@ -337,46 +342,71 @@ def linked_batches( request: Request, teacher: models.Teacher = Depends(get_curr
     
 # @app.post("/create-quiz") ---> generate_preview ---> /save_quiz (to allow teacher to see the quiz if he assured with it can save in db)
 
+MAX_PDF_BYTES = 15 * 1024 * 1024 # 15 MB max limit
+
 #2.1 (generation of quiz through llm asynchronously)
 @app.post("/generate_preview")
-@sliding_limiter.limit("3/minute;30/hour", key_func=get_user_key)  # Per teacher
-@sliding_limiter.limit("27/minute", key_func=get_global_key)       # Below Groq RPM cap(30/minute)
+@sliding_limiter.limit("2/minute;15/hour", key_func=get_user_key)  # Per teacher
+@sliding_limiter.limit("10/minute;200/day", key_func=get_global_key)       # Below Groq RPM cap(30/minute) as i call runs 2 tiimes for backfill so 12*2=24
 async def generate_quiz(
     request: Request,
     batch_id: int = Form(...),
-    topic: str = Form(...),
-    num_questions: int = Form(...),
-    generation_mode: str = Form(...),
-    start_page: Optional[int] = Form(None), # Optional kyunki sirf method 2 me aayega
-    end_page: Optional[int] = Form(None),   # Optional kyunki sirf method 2 me aayega
+    topic: str = Form(...,min_length=2, max_length=150),
+    num_questions: int = Form(...,ge=1,le=50),
+    generation_mode: Literal["general_topic", "generate_from_content", "extract_from_quiz"] = Form(...),
+    start_page: Optional[int] = Form(None,ge=1), # Optional kyunki sirf method 2 me aayega
+    end_page: Optional[int] = Form(None,ge=1),   # Optional kyunki sirf method 2 me aayega
     file: Optional[UploadFile] = File(None),
     current_user: dict = Depends(teacher_batch_ownership),
     db: Session = Depends(get_db)
 ):  
-    # authenticationa & RBAC already handled by :-check_teacher_authority         
+    # authenticationa & RBAC already handled by :-check_teacher_authority
+    
+    if generation_mode == "generate_from_content":
+        if start_page is None or end_page is None or start_page > end_page:
+            raise HTTPException(status_code=400, detail="Valid start_page and end_page required (start <= end)")         
     
     # 1. Extract File Bytes (If uploaded)
     file_bytes = None
-    if file:
-        file_bytes = await file.read() # File ko memory me read kar liya and this is non-blocking
+    if generation_mode != "general_topic":
+        if not file:
+            raise HTTPException(status_code=400, detail="PDF file is required for this mode")
+        file_bytes = await file.read(MAX_PDF_BYTES + 1) # File ko memory me read kar liya and this is non-blocking
+        if len(file_bytes) > MAX_PDF_BYTES:
+            raise HTTPException(status_code=413, detail="PDF exceeds 10 MB limit")
+        if not file_bytes.startswith(b"%PDF"):
+            raise HTTPException(status_code=400, detail="Invalid file: must be a real PDF")
    
     # 3. LANGCHAIN AI PIPELINE (llm question generation)
     
-    # llm is instructed through dto to generate ouput in list of question(also specified in dto)
     generated_questions = []
+    try:
+        generated_questions, truncated = await ai_engine.generate_quiz_via_llm(
+            mode=generation_mode,
+            topic=topic,
+            count=num_questions,
+            file_bytes=file_bytes,
+            start_page=start_page,
+            end_page=end_page
+        )
+    except ValueError as e:      # bad/empty/scanned PDF, wrong page range
+        raise HTTPException(status_code=400, detail=str(e))
+    except RuntimeError as e:    # Groq unavailable / rate-limited
+        raise HTTPException(status_code=503, detail=str(e))
 
-    generated_questions =  await ai_engine.generate_quiz_via_llm(mode=generation_mode,
-                                    topic=topic,
-                                    count=num_questions,
-                                    file_bytes=file_bytes,
-                                    start_page=start_page,
-                                    end_page=end_page
-                                    )
     if generated_questions:
-        return {"message":"preview generated, have a look","questions":generated_questions}
+        return {
+            "message": "preview generated, have a look",
+            "questions": generated_questions,
+            "truncated": truncated
+        }
     else:
-        raise HTTPException(status_code=500,detail="Failed to generate quiz: mentioned topic is not present in pdf")
+        raise HTTPException(
+            status_code=404,
+            detail="No questions could be generated for this topic from the given input."
+        )
 
+    
 #2.2 (saving the quiz after teacher confirmation)
 @app.post("/save_quiz")
 @fixed_limiter.limit("3/minute;30/hour")  # Per teacher
@@ -569,7 +599,11 @@ def submit_quiz(request:Request, submission: dtos.QuizSubmit, student = Depends(
     # Score DB me save karo
     attempt = models.Attempt(student_id=student.id, quiz_id=submission.quiz_id, score=score)
     db.add(attempt)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="You have already attempted this quiz!")
     
     return {"message": "Quiz submitted Successfully!",
             "total_Questions": len(db_questions),

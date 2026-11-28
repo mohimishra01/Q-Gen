@@ -348,7 +348,14 @@ def teacher_dashboard():
                                  }
                             st.success("Preview Generated! Scroll down to verify.")
                         else:
-                            st.error(f"Error: {response.text}")
+                            try:
+                                detail = response.json().get("detail", response.text)
+                            except ValueError:
+                                detail = response.text
+
+                            if isinstance(detail, list):   # 422 validation errors
+                                detail = "Invalid input. Topic must be 2-150 characters and all fields must be filled."
+                            st.error(detail)
             
         if st.session_state.preview_quiz:
             st.divider()
