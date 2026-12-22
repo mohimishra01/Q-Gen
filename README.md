@@ -169,7 +169,7 @@ Q-Gen/
 │   └── tests/
 ├── frontend/
 │   └── frontend.py              # Streamlit UI
-├── docs/images/                 # Handwritten design notes
+├── Docs/images/                 # Handwritten design notes
 ├── requirements.txt
 └── requirements-dev.txt
 ```
@@ -280,14 +280,14 @@ These are my handwritten notes from designing the project. They were drawn **bef
 <details>
 <summary><b>Architecture</b></summary>
 
-![Handwritten architecture diagram](docs/images/architecture-notes.jpg)
+![Handwritten architecture diagram](Docs/images/architecture-notes.jpg)
 
 </details>
 
 <details>
 <summary><b>User flow</b></summary>
 
-![Handwritten user flow diagram](docs/images/user-flow-notes.jpg)
+![Handwritten user flow diagram](Docs/images/user-flow-notes.jpg)
 
 </details>
 
@@ -296,6 +296,6 @@ These are my handwritten notes from designing the project. They were drawn **bef
 
 In the code, `teacher_batches` has its own `id` plus a unique `(teacher_id, batch_id)` pair.
 
-![Handwritten ER diagram](docs/images/erd-notes.jpg)
+![Handwritten ER diagram](Docs/images/erd-notes.jpg)
 
 </details>
