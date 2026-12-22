@@ -1,4 +1,17 @@
+# Virtual environments
 env/
+venv/
+.venv/
+
+# Secrets
 .env
-quizapp.db
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+# Local database
+*.db
+
+# Caches
 __pycache__/
+.pytest_cache/

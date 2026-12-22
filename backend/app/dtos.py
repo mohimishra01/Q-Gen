@@ -1,13 +1,13 @@
 # DTO - Data Transfer Object.They strictly define how the data (payload) is transferred
 # between the frontend and backend, without worrying about how it is stored in the database."
-from pydantic import BaseModel,Field,ConfigDict, model_validator
+from pydantic import BaseModel,Field,ConfigDict, model_validator, field_validator
 from typing import List, Optional, Literal
-from mcq_validator import hard_checks
+from app.services.mcq_validator import hard_checks
 
 # new user creation schema for  transfer of data and validation
 class NewUser(BaseModel):
-    username: str
-    password: str
+    username: str = Field(min_length=3, max_length=50)
+    password: str = Field(min_length=5, max_length=72)
     role: Literal["student", "teacher"]
 
 #student data transfer schema
@@ -64,7 +64,7 @@ class QuestionCreate(BaseModel):
     options: List[str] = Field(description="Exactly 4 multiple choice options")
     correct_answer: str = Field(description="The exact string of the correct option")
 class LLMQuizOutput(BaseModel):
-    questions: List[QuestionCreate]
+    questions: List[QuestionCreate]= Field(min_length=1, max_length=50)
 
 
 # after preview the data is sent to db for saving- quiz data validation for storing in db
@@ -78,8 +78,14 @@ class QuestionSaveSchema(BaseModel):
         return self
 class QuizSaveSchema(BaseModel):
     batch_id: int
-    topic: str
-    questions: List[QuestionSaveSchema]
+    topic: str= Field(min_length=2, max_length=150)
+    questions: List[QuestionSaveSchema] = Field(min_length=1, max_length=50)
+    @field_validator("topic")
+    @classmethod
+    def validate_topic(cls, value):
+        if not value.strip():
+            raise ValueError("Topic cannot be empty")
+        return value.strip()
 
 
 # quiz questions sent to student format for transfer and validation

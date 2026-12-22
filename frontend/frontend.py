@@ -107,11 +107,11 @@ def auth_page():
                 if response.status_code == 200:
                     st.success("Account created successfully! Please go to the Login tab.")
                 else:
-                    # 1. Check if the server explicitly sent JSON
                     is_json = "application/json" in response.headers.get("Content-Type", "")
-                    # 2. Extract cleanly based on the type
-                    error_msg = response.json().get("detail") if is_json else response.text
-                    st.error(f"Error: {error_msg}")
+                    detail = response.json().get("detail") if is_json else response.text
+                    if isinstance(detail, list):   # 422 validation error
+                        detail = "; ".join(f"{d['loc'][-1]}: {d['msg']}" for d in detail)
+                    st.error(f"Error: {detail}")
 
 # ==========================================
 # 2. Teacher Dashboard

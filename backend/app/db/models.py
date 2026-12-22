@@ -1,6 +1,6 @@
-from sqlalchemy import Column, Integer, String, ForeignKey,JSON
+from sqlalchemy import Column, Integer, String, ForeignKey,JSON, UniqueConstraint
 from sqlalchemy.orm import relationship
-from database import Base
+from app.db.database import Base
 
 class User(Base):
     __tablename__ = "users"
@@ -20,7 +20,7 @@ class Student(Base):
 
     #relationships
     batch = relationship("Batch")
-    attempts = relationship("Attempt")
+    attempts = relationship("Attempt", back_populates="student")
 
 class Teacher(Base):
     __tablename__ = "teachers"
@@ -43,6 +43,7 @@ class Batch(Base):
 
 class TeacherBatch(Base):
     __tablename__ = "teacher_batches"
+    __table_args__ = (UniqueConstraint("teacher_id", "batch_id", name="uq_teacher_batch"),)
     id = Column(Integer, primary_key=True, index=True)
     teacher_id = Column(Integer, ForeignKey("teachers.id"), nullable=False)
     batch_id = Column(Integer, ForeignKey("batches.id"), nullable=False)
@@ -57,7 +58,7 @@ class Quiz(Base):
     #relationships
     batch = relationship("Batch")
     questions = relationship("Question") # Links to all questions in this quiz
-    attempts = relationship("Attempt") # Links to all student attempts for this quiz
+    attempts = relationship("Attempt", back_populates="quiz") # Links to all student attempts for this quiz
 
 class Question(Base):
     __tablename__ = "questions"
@@ -69,14 +70,15 @@ class Question(Base):
 
 class Attempt(Base):
     __tablename__ = "attempts"
+    __table_args__ = (UniqueConstraint("student_id", "quiz_id", name="uq_student_quiz"),)
     id = Column(Integer, primary_key=True, index=True)
     student_id = Column(Integer, ForeignKey("students.id"), nullable=False)
     quiz_id = Column(Integer, ForeignKey("quizzes.id"), nullable=False)
     score = Column(Integer, nullable=False)
 
     #relationships
-    student = relationship("Student") # Links to the student who took it
-    quiz = relationship("Quiz") # Links to the quiz taken
+    student = relationship("Student", back_populates="attempts") # Links to the student who took it
+    quiz = relationship("Quiz", back_populates="attempts") # Links to the quiz taken
 
 """
 primary_key=True: Uniquely identifies each row. It automatically prevents duplicates and nulls for that specific column, acting as the absolute reference point for the record.

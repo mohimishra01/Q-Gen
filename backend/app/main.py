@@ -23,14 +23,14 @@ load_dotenv()
 from fastapi import Request                                    #Gives slowapi access to the incoming HTTP request object
 from fastapi.responses import JSONResponse                     # to return json response from custom 429 error handler
 from slowapi.errors import RateLimitExceeded                   # rate limit exception thrown to handler
-from rate_limiter import sliding_limiter, fixed_limiter, global_limiter,get_user_key, get_global_key    # Redis limiters (slinding and fixed window)        
+from app.rate_limiter import sliding_limiter, fixed_limiter, global_limiter,get_user_key, get_global_key    # Redis limiters (slinding and fixed window)        
 from slowapi.middleware import SlowAPIASGIMiddleware           # imports slowapi asgi middleware that intercepts  every incoming request
 
 #user_created_files import
-import ai_engine
-import dtos
-import models
-from database import engine, SessionLocal
+from app.services import quiz_generator
+from app import dtos
+from app.db import models
+from app.db.database import engine, SessionLocal
 
 
 #this line, models.py ki saari tables DB me create kar deti hai.
@@ -158,26 +158,22 @@ def teacher_BatchAndQuiz_ownership(
 
     return teacher
 
-# 9. RBAC: STUDENT (Checks if Quiz belongs to Student's Batch) ---
-def check_student_authority(
-    quiz_id: Optional[int] = None,                  # Grabs {quiz_id} from URL in GET /quiz/{quiz_id}
-    submission: Optional[dtos.QuizSubmit] = None,   # Grabs JSON body in POST /submit-quiz
-    current_user: dict = Depends(require_student),  # Chains Role Check + JWT Verification!
-    db: Session = Depends(get_db)
-):
-    student = db.query(models.Student).filter(models.Student.user_id == current_user.get("user_id")).first()
-    if not student:
-        raise HTTPException(status_code=403, detail="Complete your student profile first")
-
-    target_quiz_id = submission.quiz_id if submission else quiz_id
-    quiz = db.query(models.Quiz).filter(models.Quiz.id == target_quiz_id).first()
+# 9. RBAC: STUDENT (Checks if Quiz belongs to Student's Batch during accessing and submitting quiz) ---
+def ensure_batch(quiz_id, student, db):
+    quiz = db.query(models.Quiz).filter_by(id=quiz_id).first()
     if not quiz:
-        raise HTTPException(status_code=404, detail="Quiz not found")
-
+        raise HTTPException(404, "Quiz not found")
     if quiz.batch_id != student.batch_id:
-        raise HTTPException(status_code=403, detail="This quiz does not belong to your batch")
+        raise HTTPException(403, "This quiz does not belong to your batch")
 
-    return student  # Returns the SQLAlchemy Student object directly to endpoints
+def can_view_quiz(quiz_id: int, student=Depends(get_current_student_profile), db=Depends(get_db)):
+    ensure_batch(quiz_id, student, db)
+    return student
+
+def can_submit_quiz(submission: dtos.QuizSubmit, student=Depends(get_current_student_profile), db=Depends(get_db)):
+    ensure_batch(submission.quiz_id, student, db)
+    return student
+
 
 # ==========================================
 # SHARED APIs
@@ -373,7 +369,7 @@ async def generate_quiz(
             raise HTTPException(status_code=400, detail="PDF file is required for this mode")
         file_bytes = await file.read(MAX_PDF_BYTES + 1) # File ko memory me read kar liya and this is non-blocking
         if len(file_bytes) > MAX_PDF_BYTES:
-            raise HTTPException(status_code=413, detail="PDF exceeds 10 MB limit")
+            raise HTTPException(status_code=413, detail="PDF exceeds 15 MB limit")
         if not file_bytes.startswith(b"%PDF"):
             raise HTTPException(status_code=400, detail="Invalid file: must be a real PDF")
    
@@ -381,7 +377,7 @@ async def generate_quiz(
     
     generated_questions = []
     try:
-        generated_questions, truncated = await ai_engine.generate_quiz_via_llm(
+        generated_questions, truncated = await quiz_generator.generate_quiz_via_llm(
             mode=generation_mode,
             topic=topic,
             count=num_questions,
@@ -564,7 +560,7 @@ def get_available_quizzes(request:Request, student: models.Student = Depends(get
 # 3. GET QUIZ BY ID (For attempting the quiz - Hides correct answers)
 @app.get("/quiz/{quiz_id}", response_model=dtos.QuizSentDB)
 @fixed_limiter.limit("10/minute")
-def get_quiz_to_attempt(request:Request, quiz_id: int, student = Depends(check_student_authority), db: Session = Depends(get_db)):
+def get_quiz_to_attempt(request:Request, quiz_id: int, student = Depends(can_view_quiz), db: Session = Depends(get_db)):
 
     quiz=db.query(models.Quiz).filter(models.Quiz.id==quiz_id).first()
     #questions = db.query(models.Question).filter(models.Question.quiz_id == quiz_id).all()
@@ -576,7 +572,7 @@ def get_quiz_to_attempt(request:Request, quiz_id: int, student = Depends(check_s
 # 4. SUBMIT QUIZ & EVALUATION ENGINE
 @app.post("/submit-quiz", response_model=dtos.SubmitQuizResponse)
 @fixed_limiter.limit("5/minute")
-def submit_quiz(request:Request, submission: dtos.QuizSubmit, student = Depends(check_student_authority), db: Session = Depends(get_db)):
+def submit_quiz(request:Request, submission: dtos.QuizSubmit, student = Depends(can_submit_quiz), db: Session = Depends(get_db)):
     # Authenticationa & RBAC already handled by check_student_authority
     
     # Check if student already submitted this quiz

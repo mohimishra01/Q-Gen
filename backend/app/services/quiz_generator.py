@@ -10,10 +10,10 @@ load_dotenv()
 import difflib
 
 # for pydantic dtos used for llm output generation schema
-import dtos
+from app import dtos
 
 # fxns that validate each constraint with question and quiz like- no duplication, valid options and asnwer option and many more
-from mcq_validator import validate_question, deduplicate_llm_quiz
+from app.services.mcq_validator import validate_question, deduplicate_llm_quiz
 
 import logging
 from collections import Counter
